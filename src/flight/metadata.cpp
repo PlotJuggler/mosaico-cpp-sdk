@@ -29,33 +29,40 @@ std::optional<std::string> extractOntologyTag(const std::shared_ptr<arrow::KeyVa
   return std::nullopt;
 }
 
+std::unordered_map<std::string, std::string> userMetadataFromObject(const json& object) {
+  std::unordered_map<std::string, std::string> result;
+  if (!object.is_object()) {
+    return result;
+  }
+  for (const auto& [key, value] : object.items()) {
+    // Filter out internal ROS keys (matches Python SDK behavior).
+    if (key.rfind("ros:", 0) == 0) {
+      continue;
+    }
+    result[key] = value.is_string() ? value.get<std::string>() : value.dump();
+  }
+  return result;
+}
+
+std::unordered_map<std::string, std::string> userMetadataFromJson(std::string_view json_text) {
+  try {
+    return userMetadataFromObject(json::parse(json_text));
+  } catch (const json::exception&) {
+    return {};
+  }
+}
+
 std::unordered_map<std::string, std::string> extractUserMetadata(
     const std::shared_ptr<arrow::KeyValueMetadata>& metadata) {
-  std::unordered_map<std::string, std::string> result;
   if (!metadata) {
-    return result;
+    return {};
   }
 
   auto idx = metadata->FindKey("mosaico:user_metadata");
   if (idx < 0) {
-    return result;
+    return {};
   }
-
-  try {
-    auto j = json::parse(metadata->value(idx));
-    for (auto& [key, value] : j.items()) {
-      // Filter out internal ROS keys (matches Python SDK behavior).
-      if (key.rfind("ros:", 0) == 0) {
-        continue;
-      }
-      if (value.is_string()) {
-        result[key] = value.get<std::string>();
-      } else {
-        result[key] = value.dump();
-      }
-    }
-  } catch (const json::exception&) {}
-  return result;
+  return userMetadataFromJson(metadata->value(idx));
 }
 
 std::optional<std::string> detectOntologyTag(const std::shared_ptr<arrow::Schema>& schema) {
