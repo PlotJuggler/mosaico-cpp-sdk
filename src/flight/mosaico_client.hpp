@@ -34,10 +34,13 @@ class MosaicoClient {
       const std::string& server_uri, int timeout_seconds, size_t pool_size = 4, const std::string& tls_cert_path = "",
       const std::string& api_key = "");
 
-  // Server metadata
+  // Server metadata. Also detects the server's wire dialect (JSON up to
+  // mosaicod 0.7, protobuf from 0.8), which every later call follows.
   arrow::Result<ServerVersion> version();
 
   // Metadata query — compose with QueryTopicBuilder / QuerySequenceBuilder.
+  // JSON dialect only (mosaicod <= 0.7), like the notification list/purge
+  // and API key calls below: they return NotImplemented on newer servers.
   // Per Python SDK: multiple filters are ANDed (topics matching all clauses).
   arrow::Result<QueryResponse> query(const std::vector<QueryFilter>& filters);
 
@@ -50,11 +53,11 @@ class MosaicoClient {
 
   // Lists topics in a sequence with one GetFlightInfo call. The returned
   // TopicInfo entries have `topic_name`, `min_ts_ns`, `max_ts_ns`, and
-  // `ticket_bytes` filled in from the sequence-level endpoint metadata; the
-  // `schema`, `ontology_tag`, and `user_metadata` fields are LEFT EMPTY here
-  // and must be fetched on demand via getTopicMetadata(). This avoids the
-  // 1-RPC-per-topic round-trips that previously dominated the open-sequence
-  // latency.
+  // `ticket_bytes` filled in from the sequence-level endpoint metadata
+  // (from mosaicod 0.7 also `ontology_tag` and `user_metadata`); the
+  // `schema` field is LEFT EMPTY here and must be fetched on demand via
+  // getTopicMetadata(). This avoids the 1-RPC-per-topic round-trips that
+  // previously dominated the open-sequence latency.
   arrow::Result<std::vector<TopicInfo>> listTopics(const std::string& sequence_name);
 
   // Fetches the schema + ontology tag + user metadata for a single topic
@@ -118,6 +121,13 @@ class MosaicoClient {
   arrow::Status revokeApiKey(const std::string& fingerprint);
 
  private:
+  // Wire dialect of the connected server. Set by version(); dialect() runs
+  // version() first if needed.
+  arrow::Result<WireDialect> dialect();
+  // NotImplemented on protobuf servers, for the calls ported only to JSON.
+  arrow::Status requireJsonDialect(const char* call);
+  arrow::Status reportNotification(
+      const std::string& action, const std::string& locator, const std::string& type, const std::string& message);
   arrow::Status doAction(
       arrow::flight::FlightClient* client, const std::string& action_type, const std::string& json_body,
       std::string* response = nullptr);
@@ -125,6 +135,7 @@ class MosaicoClient {
 
   ConnectionPool pool_;
   int timeout_;
+  std::atomic<WireDialect> dialect_{WireDialect::kUnknown};
 };
 
 }  // namespace mosaico

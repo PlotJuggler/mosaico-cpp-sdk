@@ -57,6 +57,10 @@ struct TopicInfo {
   std::string resource_locator;
 };
 
+// How a server encodes Flight commands, action bodies and app_metadata:
+// JSON up to mosaicod 0.7, protobuf from 0.8.
+enum class WireDialect : uint8_t { kUnknown, kJson, kProtobuf };
+
 struct TimeRange {
   std::optional<int64_t> start_ns;
   std::optional<int64_t> end_ns;

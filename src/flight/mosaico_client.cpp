@@ -21,6 +21,7 @@
 #include "flight/logging.hpp"
 #include "flight/metadata.hpp"
 #include "flight/utils.hpp"
+#include "flight/wire_proto.hpp"
 
 namespace fl = arrow::flight;
 using json = nlohmann::json;
@@ -194,66 +195,37 @@ bool isSafeResourceName(const std::string& s) {
   return true;
 }
 
-// Parse endpoint app_metadata JSON for per-topic info.
-// The server packs topic info under `info`:
-//   { "resource_locator": "...",
-//     "info": { "total_bytes": N, "chunks_number": N,
-//               "timestamp": { "start_ns": ns, "end_ns": ns }, ... },
-//     "created_at_ns": ns, "locked": bool }
-//
-// Each field is read in a separate step so a breakpoint can land on any
-// intermediate value. A missing field leaves the corresponding out-param
-// untouched at its caller-supplied default.
-bool parseEndpointInfo(const std::string& metadata, int64_t& ts_min, int64_t& ts_max, int64_t& total_bytes) {
-  if (metadata.empty()) {
-    return false;
+// Reads the size and time range of a JSON TopicAppMetadata from
+//   <key>: { "total_bytes", <chunks_key>, <range_key>: { "start_ns", "end_ns" } }
+void readDataInfo(const json& root, const char* key, const char* chunks_key, const char* range_key, TopicInfo& out) {
+  const json* data = tryGetObject(root, key);
+  if (data == nullptr) {
+    return;
   }
-
-  try {
-    // Step 1: parse the app_metadata blob.
-    const json root = json::parse(metadata);
-
-    // Step 2: locate the top-level "info" object.
-    const json* info = tryGetObject(root, "info");
-    if (info == nullptr) {
-      return false;
+  if (auto v = tryGetInt64(*data, "total_bytes"); v.has_value()) {
+    out.total_size_bytes = *v;
+  }
+  if (auto v = tryGetInt64(*data, chunks_key); v.has_value()) {
+    out.chunks_number = *v;
+  }
+  if (const json* range = tryGetObject(*data, range_key); range != nullptr) {
+    if (auto v = tryGetInt64(*range, "start_ns"); v.has_value()) {
+      out.min_ts_ns = *v;
     }
-
-    // Step 3: read total_bytes if present.
-    const auto bytes_opt = tryGetInt64(*info, "total_bytes");
-    if (bytes_opt.has_value()) {
-      total_bytes = *bytes_opt;
+    if (auto v = tryGetInt64(*range, "end_ns"); v.has_value()) {
+      out.max_ts_ns = *v;
     }
-
-    // Step 4: read the nested "timestamp" object, if present.
-    const json* timestamp = tryGetObject(*info, "timestamp");
-    if (timestamp == nullptr) {
-      return true;
-    }
-
-    // Step 5: extract min/max from the timestamp object.
-    const auto start_opt = tryGetInt64(*timestamp, "start_ns");
-    if (start_opt.has_value()) {
-      ts_min = *start_opt;
-    }
-
-    const auto end_opt = tryGetInt64(*timestamp, "end_ns");
-    if (end_opt.has_value()) {
-      ts_max = *end_opt;
-    }
-
-    return true;
-  } catch (const json::exception&) {
-    return false;
   }
 }
 
-// Parse the full TopicAppMetadata blob into a TopicInfo. Fills every field
-// the server advertises (see mosaicod-marshal/src/flight.rs TopicAppMetadata):
-// created_at_ns, completed_at_ns, locked, resource_locator, plus the nested
-// info.{total_bytes, chunks_number, timestamp}.
-// Does not touch TopicInfo fields populated from other sources (topic_name,
-// ticket_bytes, schema, ontology_tag, user_metadata).
+// Parse a JSON TopicAppMetadata blob (mosaicod <= 0.7) into a TopicInfo:
+// created_at_ns, completed_at_ns, locked, resource_locator, and the size and
+// time range. mosaicod <= 0.6 nests those under
+//   "info": { "total_bytes", "chunks_number", "timestamp": { "start_ns", "end_ns" } }
+// mosaicod 0.7 sends the 0.8 field layout as JSON instead:
+//   "data_info": { "total_bytes", "total_chunks_count", "interval": { "start_ns", "end_ns" } }
+// plus "ontology_tag" and a "user_metadata" object, which 0.6 sent only in the
+// Arrow schema metadata. Does not touch topic_name, ticket_bytes or schema.
 bool parseTopicAppMetadata(const std::string& metadata, TopicInfo& out) {
   if (metadata.empty()) {
     return false;
@@ -275,22 +247,13 @@ bool parseTopicAppMetadata(const std::string& metadata, TopicInfo& out) {
       out.resource_locator = *v;
     }
 
-    const json* info = tryGetObject(root, "info");
-    if (info != nullptr) {
-      if (auto v = tryGetInt64(*info, "total_bytes"); v.has_value()) {
-        out.total_size_bytes = *v;
-      }
-      if (auto v = tryGetInt64(*info, "chunks_number"); v.has_value()) {
-        out.chunks_number = *v;
-      }
-      if (const json* ts = tryGetObject(*info, "timestamp"); ts != nullptr) {
-        if (auto v = tryGetInt64(*ts, "start_ns"); v.has_value()) {
-          out.min_ts_ns = *v;
-        }
-        if (auto v = tryGetInt64(*ts, "end_ns"); v.has_value()) {
-          out.max_ts_ns = *v;
-        }
-      }
+    readDataInfo(root, "info", "chunks_number", "timestamp", out);
+    readDataInfo(root, "data_info", "total_chunks_count", "interval", out);
+    if (auto v = tryGetString(root, "ontology_tag"); v.has_value()) {
+      out.ontology_tag = *v;
+    }
+    if (const json* user = tryGetObject(root, "user_metadata"); user != nullptr) {
+      out.user_metadata = userMetadataFromObject(*user);
     }
     return true;
   } catch (const json::exception&) {
@@ -298,9 +261,9 @@ bool parseTopicAppMetadata(const std::string& metadata, TopicInfo& out) {
   }
 }
 
-// Parse the top-level FlightInfo.app_metadata (SequenceAppMetadata) into a
-// SequenceInfo. Fills created_at_ns, resource_locator, and the sessions
-// vector. See mosaicod-marshal/src/flight.rs SequenceAppMetadata.
+// Parse a JSON FlightInfo.app_metadata (SequenceAppMetadata, mosaicod <= 0.7)
+// into a SequenceInfo: created_at_ns, resource_locator, the sessions, and, on
+// mosaicod 0.7, the "user_metadata" object (0.6 sent it in the schema metadata).
 bool parseSequenceAppMetadata(const std::string& metadata, SequenceInfo& out) {
   if (metadata.empty()) {
     return false;
@@ -348,9 +311,78 @@ bool parseSequenceAppMetadata(const std::string& metadata, SequenceInfo& out) {
         out.sessions.push_back(std::move(si));
       }
     }
+    if (const json* user = tryGetObject(root, "user_metadata"); user != nullptr) {
+      out.user_metadata = userMetadataFromObject(*user);
+    }
     return true;
   } catch (const json::exception&) {
     return false;
+  }
+}
+
+bool parseTopicMetadata(WireDialect dialect, const std::string& metadata, TopicInfo& out) {
+  if (dialect == WireDialect::kProtobuf) {
+    return !metadata.empty() && wire::decodeTopicAppMetadata(metadata, out);
+  }
+  return parseTopicAppMetadata(metadata, out);
+}
+
+bool parseSequenceMetadata(WireDialect dialect, const std::string& metadata, SequenceInfo& out) {
+  if (dialect == WireDialect::kProtobuf) {
+    return !metadata.empty() && wire::decodeSequenceAppMetadata(metadata, out);
+  }
+  return parseSequenceAppMetadata(metadata, out);
+}
+
+// GetFlightInfo command for a sequence or topic locator, with an optional
+// time window: JSON up to mosaicod 0.7, flight.GetFlightInfoCmd from 0.8.
+fl::FlightDescriptor flightInfoDescriptor(
+    WireDialect dialect, const std::string& locator, const TimeRange& range = {}) {
+  if (dialect == WireDialect::kProtobuf) {
+    return fl::FlightDescriptor::Command(wire::encodeGetFlightInfoCmd(locator, range));
+  }
+  json cmd = {{"resource_locator", locator}};
+  if (range.start_ns.has_value()) {
+    cmd["timestamp_ns_start"] = *range.start_ns;
+  }
+  if (range.end_ns.has_value()) {
+    cmd["timestamp_ns_end"] = *range.end_ns;
+  }
+  return fl::FlightDescriptor::Command(cmd.dump());
+}
+
+arrow::Result<ServerVersion> parseJsonServerVersion(const std::string& response) {
+  try {
+    // Unwrap the {"response": ...} shell, then read each scalar independently.
+    const json root = json::parse(response);
+    const json& payload = unwrapResponse(root);
+    if (!payload.is_object()) {
+      return arrow::Status::IOError("version response not an object: ", response);
+    }
+
+    ServerVersion v;
+    if (auto version_str = tryGetString(payload, "version"); version_str.has_value()) {
+      v.version = *version_str;
+    }
+    const json* semver = tryGetObject(payload, "semver");
+    if (semver == nullptr) {
+      return v;
+    }
+    if (auto major = tryGetUint64(*semver, "major"); major.has_value()) {
+      v.major = *major;
+    }
+    if (auto minor = tryGetUint64(*semver, "minor"); minor.has_value()) {
+      v.minor = *minor;
+    }
+    if (auto patch = tryGetUint64(*semver, "patch"); patch.has_value()) {
+      v.patch = *patch;
+    }
+    if (auto pre = tryGetString(*semver, "pre"); pre.has_value()) {
+      v.pre = *pre;
+    }
+    return v;
+  } catch (const json::exception& e) {
+    return arrow::Status::Invalid("malformed version response: ", e.what());
   }
 }
 
@@ -410,63 +442,52 @@ arrow::Status MosaicoClient::doAction(
 
 arrow::Result<ServerVersion> MosaicoClient::version() {
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
-
   std::string response;
-  ARROW_RETURN_NOT_OK(doAction(&*conn, "version", "{}", &response));
 
-  if (response.empty()) {
-    return arrow::Status::IOError("version returned empty response");
-  }
-
-  try {
-    // Step 1: parse the raw response and unwrap the {"response": ...} shell.
-    const json root = json::parse(response);
-    const json& payload = unwrapResponse(root);
-    if (!payload.is_object()) {
-      return arrow::Status::IOError("version response not an object: ", response);
-    }
-
-    // Step 2: extract each scalar independently.
+  // mosaicod >= 0.8: "info" with a protobuf body (core.Empty, zero bytes) and
+  // a responses.ServerInfo reply.
+  auto status = doAction(&*conn, "info", std::string(), &response);
+  if (status.ok()) {
     ServerVersion v;
-
-    const auto version_str = tryGetString(payload, "version");
-    if (version_str.has_value()) {
-      v.version = *version_str;
+    if (!wire::decodeServerInfo(response, v)) {
+      return arrow::Status::IOError("malformed info response");
     }
-
-    // Step 3: drop into the "semver" sub-object if present.
-    const json* semver = tryGetObject(payload, "semver");
-    if (semver == nullptr) {
-      return v;
-    }
-
-    const auto major = tryGetUint64(*semver, "major");
-    if (major.has_value()) {
-      v.major = *major;
-    }
-
-    const auto minor = tryGetUint64(*semver, "minor");
-    if (minor.has_value()) {
-      v.minor = *minor;
-    }
-
-    const auto patch = tryGetUint64(*semver, "patch");
-    if (patch.has_value()) {
-      v.patch = *patch;
-    }
-
-    const auto pre = tryGetString(*semver, "pre");
-    if (pre.has_value()) {
-      v.pre = *pre;
-    }
-
+    dialect_.store(WireDialect::kProtobuf);
     return v;
-  } catch (const json::exception& e) {
-    return arrow::Status::Invalid("malformed version response: ", e.what());
   }
+  // A server that speaks another dialect refuses the request as invalid.
+  // Anything else (unreachable, unauthenticated, TLS) is a real failure.
+  if (!status.IsInvalid()) {
+    return status;
+  }
+
+  // mosaicod 0.7 answers "info" in JSON; mosaicod <= 0.6 only knows "version".
+  status = doAction(&*conn, "info", "{}", &response);
+  if (status.IsInvalid()) {
+    status = doAction(&*conn, "version", "{}", &response);
+  }
+  ARROW_RETURN_NOT_OK(status);
+  dialect_.store(WireDialect::kJson);
+  return parseJsonServerVersion(response);
+}
+
+arrow::Result<WireDialect> MosaicoClient::dialect() {
+  if (dialect_.load() == WireDialect::kUnknown) {
+    ARROW_RETURN_NOT_OK(version().status());
+  }
+  return dialect_.load();
+}
+
+arrow::Status MosaicoClient::requireJsonDialect(const char* call) {
+  ARROW_ASSIGN_OR_RAISE(const auto wire_dialect, dialect());
+  if (wire_dialect != WireDialect::kJson) {
+    return arrow::Status::NotImplemented(call, " is not supported on mosaicod >= 0.8 servers");
+  }
+  return arrow::Status::OK();
 }
 
 arrow::Result<QueryResponse> MosaicoClient::query(const std::vector<QueryFilter>& filters) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("query"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
 
   std::string request_dump;
@@ -566,6 +587,7 @@ arrow::Result<std::vector<SequenceInfo>> MosaicoClient::listSequences(
     SequenceListStartedCallback on_list_started, SequenceInfoCallback on_sequence_info) {
   const auto t_begin = sdkNow();
   auto opts = callOpts();
+  ARROW_ASSIGN_OR_RAISE(const auto wire_dialect, dialect());
 
   // ListFlights only yields sequence names — endpoint metadata is empty
   // on this RPC. Size and timestamps require a per-sequence GetFlightInfo,
@@ -576,7 +598,12 @@ arrow::Result<std::vector<SequenceInfo>> MosaicoClient::listSequences(
   {
     ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
     const auto t_list = sdkNow();
-    ARROW_ASSIGN_OR_RAISE(auto listing, conn->ListFlights(opts, {}));
+    // mosaicod >= 0.8 refuses an empty criteria: it needs a sort order.
+    fl::Criteria criteria;
+    if (wire_dialect == WireDialect::kProtobuf) {
+      criteria.expression = wire::encodeListAllSequencesCmd();
+    }
+    ARROW_ASSIGN_OR_RAISE(auto listing, conn->ListFlights(opts, criteria));
     while (true) {
       ARROW_ASSIGN_OR_RAISE(auto info, listing->Next());
       if (!info) {
@@ -632,9 +659,8 @@ arrow::Result<std::vector<SequenceInfo>> MosaicoClient::listSequences(
     }
     auto& local_conn = *conn_result;
 
-    auto descriptor = fl::FlightDescriptor::Command(json{{"resource_locator", names[i]}}.dump());
     const auto t_info = sdkNow();
-    auto info_result = local_conn->GetFlightInfo(opts, descriptor);
+    auto info_result = local_conn->GetFlightInfo(opts, flightInfoDescriptor(wire_dialect, names[i]));
     const auto ms_info = sdkElapsedMs(t_info);
     if (!info_result.ok()) {
       getinfo_fail.fetch_add(1, std::memory_order_relaxed);
@@ -654,28 +680,31 @@ arrow::Result<std::vector<SequenceInfo>> MosaicoClient::listSequences(
 
     SequenceInfo& seq = sequences[i];
     for (const auto& ep : info->endpoints()) {
-      int64_t ts_min = 0, ts_max = 0, bytes = 0;
-      if (!parseEndpointInfo(ep.app_metadata, ts_min, ts_max, bytes)) {
+      TopicInfo topic;
+      if (!parseTopicMetadata(wire_dialect, ep.app_metadata, topic)) {
         continue;
       }
-      seq.total_size_bytes += bytes;
-      if (ts_min > 0 && (seq.min_ts_ns == 0 || ts_min < seq.min_ts_ns)) {
-        seq.min_ts_ns = ts_min;
+      seq.total_size_bytes += topic.total_size_bytes;
+      if (topic.min_ts_ns > 0 && (seq.min_ts_ns == 0 || topic.min_ts_ns < seq.min_ts_ns)) {
+        seq.min_ts_ns = topic.min_ts_ns;
       }
-      if (ts_max > seq.max_ts_ns) {
-        seq.max_ts_ns = ts_max;
+      if (topic.max_ts_ns > seq.max_ts_ns) {
+        seq.max_ts_ns = topic.max_ts_ns;
       }
-    }
-
-    auto schema_result = info->GetSchema(nullptr);
-    if (schema_result.ok() && *schema_result) {
-      auto meta = std::const_pointer_cast<arrow::KeyValueMetadata>((*schema_result)->metadata());
-      seq.user_metadata = extractUserMetadata(meta);
     }
 
     // Top-level FlightInfo.app_metadata is SequenceAppMetadata (created_at,
-    // sessions list). Captured for future use; no consumer today.
-    parseSequenceAppMetadata(info->app_metadata(), seq);
+    // sessions, and from mosaicod 0.7 the user metadata).
+    parseSequenceMetadata(wire_dialect, info->app_metadata(), seq);
+
+    // mosaicod <= 0.6 sends the user metadata in the schema metadata instead.
+    auto schema_result = info->GetSchema(nullptr);
+    if (schema_result.ok() && *schema_result) {
+      auto meta = std::const_pointer_cast<arrow::KeyValueMetadata>((*schema_result)->metadata());
+      if (auto user_metadata = extractUserMetadata(meta); !user_metadata.empty()) {
+        seq.user_metadata = std::move(user_metadata);
+      }
+    }
     emit_sequence_info(seq);
   });
   const auto ms_getinfo_all = sdkElapsedMs(t_getinfo_all);
@@ -701,11 +730,11 @@ arrow::Result<std::vector<TopicInfo>> MosaicoClient::listTopics(const std::strin
   // sequence critical path.
 
   std::vector<TopicInfo> topics;
+  ARROW_ASSIGN_OR_RAISE(const auto wire_dialect, dialect());
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
-  auto descriptor = fl::FlightDescriptor::Command(json{{"resource_locator", sequence_name}}.dump());
 
   const auto t_info = sdkNow();
-  ARROW_ASSIGN_OR_RAISE(auto info, conn->GetFlightInfo(opts, descriptor));
+  ARROW_ASSIGN_OR_RAISE(auto info, conn->GetFlightInfo(opts, flightInfoDescriptor(wire_dialect, sequence_name)));
   const auto ms_info = sdkElapsedMs(t_info);
   const size_t endpoint_count = info->endpoints().size();
 
@@ -719,7 +748,7 @@ arrow::Result<std::vector<TopicInfo>> MosaicoClient::listTopics(const std::strin
       continue;
     }
 
-    parseTopicAppMetadata(ep.app_metadata, topic);
+    parseTopicMetadata(wire_dialect, ep.app_metadata, topic);
     topics.push_back(std::move(topic));
   }
 
@@ -736,34 +765,41 @@ arrow::Result<TopicInfo> MosaicoClient::getTopicMetadata(
   const auto t_begin = sdkNow();
   auto opts = callOpts();
 
+  ARROW_ASSIGN_OR_RAISE(const auto wire_dialect, dialect());
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
-  auto descriptor =
-      fl::FlightDescriptor::Command(json{{"resource_locator", packResource(sequence_name, topic_name)}}.dump());
 
+  const auto descriptor = flightInfoDescriptor(wire_dialect, packResource(sequence_name, topic_name));
   const auto t_info = sdkNow();
   ARROW_ASSIGN_OR_RAISE(auto info, conn->GetFlightInfo(opts, descriptor));
   const auto ms_info = sdkElapsedMs(t_info);
 
+  // From mosaicod 0.7 the ontology tag and user metadata travel in the
+  // endpoint app_metadata; mosaicod <= 0.6 sends them in the schema metadata.
   TopicInfo topic;
   topic.topic_name = topic_name;
   if (!info->endpoints().empty()) {
     topic.ticket_bytes = info->endpoints()[0].ticket.ticket;
-    int64_t ts_min = 0, ts_max = 0, bytes = 0;
-    if (parseEndpointInfo(info->endpoints()[0].app_metadata, ts_min, ts_max, bytes)) {
-      topic.min_ts_ns = ts_min;
-      topic.max_ts_ns = ts_max;
-    }
+    parseTopicMetadata(wire_dialect, info->endpoints()[0].app_metadata, topic);
   }
 
+  // From mosaicod 0.7 the FlightInfo carries no schema: ask GetSchema, whose
+  // command has the same encoding as the GetFlightInfo one without a range.
   auto schema_result = info->GetSchema(nullptr);
+  if (!schema_result.ok() || !*schema_result) {
+    auto reply = conn->GetSchema(opts, descriptor);
+    if (reply.ok()) {
+      schema_result = (*reply)->GetSchema(nullptr);
+    }
+  }
   if (schema_result.ok() && *schema_result) {
     topic.schema = *schema_result;
     auto metadata = std::const_pointer_cast<arrow::KeyValueMetadata>(topic.schema->metadata());
-    auto tag = extractOntologyTag(metadata);
-    if (tag.has_value()) {
+    if (auto tag = extractOntologyTag(metadata); tag.has_value()) {
       topic.ontology_tag = *tag;
     }
-    topic.user_metadata = extractUserMetadata(metadata);
+    if (auto user_metadata = extractUserMetadata(metadata); !user_metadata.empty()) {
+      topic.user_metadata = std::move(user_metadata);
+    }
   }
 
   MOSAICO_SDK_LOG(
@@ -787,26 +823,16 @@ arrow::Result<PullResult> MosaicoClient::pullTopic(
   MOSAICO_SDK_LOG(
       "[Mosaico SDK] pullTopic %s/%s: tid=%s begin\n", sequence_name.c_str(), topic_name.c_str(), tid.c_str());
 
+  ARROW_ASSIGN_OR_RAISE(const auto wire_dialect, dialect());
   const auto t_checkout = sdkNow();
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   const auto ms_checkout = sdkElapsedMs(t_checkout);
   auto opts = callOpts();
 
-  // Build resource locator for the topic.
+  // GetFlightInfo for the topic, with the optional time range filter.
   std::string resource = packResource(sequence_name, topic_name);
-
-  // Build GetFlightInfo command, with optional time range filter.
-  json cmd = {{"resource_locator", resource}};
-  if (range.start_ns.has_value()) {
-    cmd["timestamp_ns_start"] = *range.start_ns;
-  }
-  if (range.end_ns.has_value()) {
-    cmd["timestamp_ns_end"] = *range.end_ns;
-  }
-
-  auto descriptor = fl::FlightDescriptor::Command(cmd.dump());
   const auto t_info = sdkNow();
-  ARROW_ASSIGN_OR_RAISE(auto info, conn->GetFlightInfo(opts, descriptor));
+  ARROW_ASSIGN_OR_RAISE(auto info, conn->GetFlightInfo(opts, flightInfoDescriptor(wire_dialect, resource, range)));
   const auto ms_info = sdkElapsedMs(t_info);
 
   // Need at least one endpoint to get the ticket.
@@ -1072,22 +1098,30 @@ std::vector<Notification> parseNotifications(const std::string& response) {
 }
 }  // namespace
 
+arrow::Status MosaicoClient::reportNotification(
+    const std::string& action, const std::string& locator, const std::string& type, const std::string& message) {
+  ARROW_ASSIGN_OR_RAISE(const auto wire_dialect, dialect());
+  ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
+  if (wire_dialect == WireDialect::kProtobuf) {
+    return doAction(&*conn, action, wire::encodeNotificationCreate(locator, type, message));
+  }
+  json payload = {{"locator", locator}, {"notification_type", type}, {"msg", message}};
+  return doAction(&*conn, action, payload.dump());
+}
+
 arrow::Status MosaicoClient::reportSequenceNotification(
     const std::string& sequence_name, const std::string& type, const std::string& message) {
-  ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
-  json payload = {{"locator", sequence_name}, {"notification_type", type}, {"msg", message}};
-  return doAction(&*conn, "sequence_notification_create", payload.dump());
+  return reportNotification("sequence_notification_create", sequence_name, type, message);
 }
 
 arrow::Status MosaicoClient::reportTopicNotification(
     const std::string& sequence_name, const std::string& topic_name, const std::string& type,
     const std::string& message) {
-  ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
-  json payload = {{"locator", packResource(sequence_name, topic_name)}, {"notification_type", type}, {"msg", message}};
-  return doAction(&*conn, "topic_notification_create", payload.dump());
+  return reportNotification("topic_notification_create", packResource(sequence_name, topic_name), type, message);
 }
 
 arrow::Result<std::vector<Notification>> MosaicoClient::listSequenceNotifications(const std::string& sequence_name) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("listSequenceNotifications"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   json payload = {{"locator", sequence_name}};
   std::string response;
@@ -1097,6 +1131,7 @@ arrow::Result<std::vector<Notification>> MosaicoClient::listSequenceNotification
 
 arrow::Result<std::vector<Notification>> MosaicoClient::listTopicNotifications(
     const std::string& sequence_name, const std::string& topic_name) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("listTopicNotifications"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   json payload = {{"locator", packResource(sequence_name, topic_name)}};
   std::string response;
@@ -1105,12 +1140,14 @@ arrow::Result<std::vector<Notification>> MosaicoClient::listTopicNotifications(
 }
 
 arrow::Status MosaicoClient::purgeSequenceNotifications(const std::string& sequence_name) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("purgeSequenceNotifications"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   json payload = {{"locator", sequence_name}};
   return doAction(&*conn, "sequence_notification_purge", payload.dump());
 }
 
 arrow::Status MosaicoClient::purgeTopicNotifications(const std::string& sequence_name, const std::string& topic_name) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("purgeTopicNotifications"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   json payload = {{"locator", packResource(sequence_name, topic_name)}};
   return doAction(&*conn, "topic_notification_purge", payload.dump());
@@ -1122,6 +1159,7 @@ arrow::Status MosaicoClient::purgeTopicNotifications(const std::string& sequence
 
 arrow::Result<ApiKeyInfo> MosaicoClient::createApiKey(
     ApiKeyPermission permission, const std::string& description, std::optional<int64_t> expires_at_ns) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("createApiKey"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
 
   json request_payload = {{"permissions", toString(permission)}, {"description", description}};
@@ -1170,6 +1208,7 @@ arrow::Result<ApiKeyInfo> MosaicoClient::createApiKey(
 }
 
 arrow::Result<ApiKeyInfo> MosaicoClient::apiKeyStatus(const std::string& fingerprint) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("apiKeyStatus"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   json request_payload = {{"api_key_fingerprint", fingerprint}};
 
@@ -1218,6 +1257,7 @@ arrow::Result<ApiKeyInfo> MosaicoClient::apiKeyStatus(const std::string& fingerp
 }
 
 arrow::Status MosaicoClient::revokeApiKey(const std::string& fingerprint) {
+  ARROW_RETURN_NOT_OK(requireJsonDialect("revokeApiKey"));
   ARROW_ASSIGN_OR_RAISE(auto conn, pool_.checkout());
   json payload = {{"api_key_fingerprint", fingerprint}};
   return doAction(&*conn, "api_key_revoke", payload.dump());
